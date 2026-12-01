@@ -18,14 +18,29 @@ Concurrency contract
   or by the referee -- the publication is closed and a fresh signature is
   required.  Reverting the sync points to values that would have supported the
   old verdict does not revive it.
+
+Correction write semantics ("减少这部分写入")
+---------------------------------------------
+A correction never wipes the group.  Inside the writer transaction it diffs
+the submitted group against the latest committed one:
+
+* points pair off by occurrence order among identical triples
+  (``a_from_ms``, ``a_to_ms``, ``b_ms`` all equal);
+* a paired point keeps its row id (the flash number in the referee's video
+  notes) and is only rewritten when its ordering key must move;
+* an unpaired new point gets a fresh id; an unpaired old point leaves the
+  group and its row is deleted;
+* positions are derived from the sparse ``seq`` key at query time, so
+  inserting or removing a point never rewrites the rows behind it.
 """
 
 from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import dataclass
 
-from .db import RACE_ID, Database, utc_now
+from .db import RACE_ID, SEQ_GAP, Database, utc_now
 from .domain import (
     NO_COMMON_OFFSET,
     NO_SYNC_POINTS,
@@ -48,19 +63,108 @@ class ServiceError(Exception):
 # ---------------------------------------------------------------- helpers
 
 
+@dataclass(frozen=True)
+class _PointTriple:
+    """The three timing fields that identify one flash for pairing."""
+
+    a_from_ms: int
+    a_to_ms: int
+    b_ms: int
+
+    @classmethod
+    def of(cls, point: SyncPoint) -> "_PointTriple":
+        return cls(point.a_from_ms, point.a_to_ms, point.b_ms)
+
+
+def _pair_points(
+    old_rows: list[sqlite3.Row], new_points: list[SyncPoint]
+) -> tuple[dict[int, int], set[int]]:
+    """Pair old and new group members by occurrence order of equal triples.
+
+    Returns ``(pairs, paired_old_ids)`` where ``pairs`` maps the new-group
+    index to the old row id it inherits.  Repeated identical flashes are
+    consumed in order on both sides, one-to-one.
+    """
+
+    old_by_triple: dict[_PointTriple, list[int]] = {}
+    for row in old_rows:
+        triple = _PointTriple(
+            row["a_from_ms"], row["a_to_ms"], row["b_ms"]
+        )
+        old_by_triple.setdefault(triple, []).append(row["id"])
+
+    pairs: dict[int, int] = {}
+    paired_old_ids: set[int] = set()
+    for index, point in enumerate(new_points):
+        candidates = old_by_triple.get(_PointTriple.of(point))
+        if candidates:
+            old_id = candidates.pop(0)
+            pairs[index] = old_id
+            paired_old_ids.add(old_id)
+    return pairs, paired_old_ids
+
+
+def _plan_sequences(
+    new_points: list[SyncPoint],
+    pairs: dict[int, int],
+    old_rows: list[sqlite3.Row],
+) -> tuple[list[int], bool]:
+    """Choose a sparse ordering key for every submitted point.
+
+    Paired points keep their old key whenever the resulting key sequence is
+    still strictly increasing in submission order; gaps between anchors are
+    filled with integer midpoints.  A full re-key (``rekeyed=True``) happens
+    only when anchors moved past each other or no midpoint room is left.
+    """
+
+    seq_by_id = {row["id"]: row["seq"] for row in old_rows}
+    n = len(new_points)
+    planned: list[int | None] = [
+        seq_by_id[pairs[i]] if i in pairs else None for i in range(n)
+    ]
+
+    anchors = [planned[i] for i in range(n) if planned[i] is not None]
+    if any(anchors[k] >= anchors[k + 1] for k in range(len(anchors) - 1)):
+        return [(i + 1) * SEQ_GAP for i in range(n)], True
+
+    i = 0
+    while i < n:
+        if planned[i] is not None:
+            i += 1
+            continue
+        j = i
+        while j < n and planned[j] is None:
+            j += 1
+        lo = planned[i - 1] if i > 0 else 0
+        hi = planned[j] if j < n else None
+        gap = (lo + 1_000_000) if hi is None else hi
+        slots = j - i
+        if gap - lo <= slots:
+            return [(k + 1) * SEQ_GAP for k in range(n)], True
+        step = (gap - lo) // (slots + 1)
+        for k in range(i, j):
+            planned[k] = lo + step * (k - i + 1)
+        i = j
+
+    return [value for value in planned if value is not None], False
+
+
 def _load_sync_points(conn: sqlite3.Connection) -> list[SyncPoint]:
     rows = conn.execute(
         "SELECT a_from_ms, a_to_ms, b_ms FROM sync_point "
-        "WHERE race_id = ? ORDER BY position, id",
+        "WHERE race_id = ? ORDER BY seq, id",
         (RACE_ID,),
     ).fetchall()
     return [SyncPoint(row["a_from_ms"], row["a_to_ms"], row["b_ms"]) for row in rows]
 
 
 def _sync_point_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Rows in submitted order; ``position`` is derived, never stored."""
+
     return conn.execute(
-        "SELECT id, position, a_from_ms, a_to_ms, b_ms FROM sync_point "
-        "WHERE race_id = ? ORDER BY position, id",
+        "SELECT id, ROW_NUMBER() OVER (ORDER BY seq, id) - 1 AS position, "
+        "seq, a_from_ms, a_to_ms, b_ms FROM sync_point WHERE race_id = ? "
+        "ORDER BY seq, id",
         (RACE_ID,),
     ).fetchall()
 
@@ -162,6 +266,12 @@ def replace_sync_points(db: Database, points: list[SyncPoint]) -> dict:
     The group is validated *before* anything is written.  If no single offset
     satisfies every point the request is rejected and the stored group is left
     untouched ("无共同解就退回").
+
+    On acceptance the submitted group is diffed against the latest committed
+    group: identical flashes pair by occurrence order and keep their ids, only
+    genuinely new points are inserted and only points that left the group are
+    deleted.  Positions are derived from the sparse ``seq`` key, so the rows
+    around an insertion or removal are not rewritten.
     """
 
     if not points:
@@ -178,19 +288,58 @@ def replace_sync_points(db: Database, points: list[SyncPoint]) -> dict:
 
     retracted: list[dict] = []
     with db.write_tx() as conn:
-        conn.execute("DELETE FROM sync_point WHERE race_id = ?", (RACE_ID,))
-        for position, point in enumerate(points):
-            conn.execute(
-                "INSERT INTO sync_point "
-                "(race_id, position, a_from_ms, a_to_ms, b_ms) VALUES (?, ?, ?, ?, ?)",
-                (
-                    RACE_ID,
-                    position,
-                    point.a_from_ms,
-                    point.a_to_ms,
-                    point.b_ms,
-                ),
+        old_rows = _sync_point_rows(conn)
+        pairs, paired_old_ids = _pair_points(old_rows, points)
+        planned_seqs, rekeyed = _plan_sequences(points, pairs, old_rows)
+
+        old_ids = {row["id"] for row in old_rows}
+        leaving_ids = old_ids - paired_old_ids
+        if leaving_ids:
+            conn.executemany(
+                "DELETE FROM sync_point WHERE id = ?",
+                [(old_id,) for old_id in leaving_ids],
             )
+
+        if rekeyed:
+            # Anchor keys would cross.  Move every surviving row to a unique
+            # negative temporary key first so the final keys never collide
+            # with the UNIQUE(race_id, seq) constraint mid-transaction.
+            surviving = [row_id for row_id in old_ids if row_id not in leaving_ids]
+            conn.executemany(
+                "UPDATE sync_point SET seq = ? WHERE id = ?",
+                [(-k, row_id) for k, row_id in enumerate(surviving, start=1)],
+            )
+
+        for index, point in enumerate(points):
+            seq = planned_seqs[index]
+            if index in pairs:
+                row_id = pairs[index]
+                if rekeyed or seq != _seq_of(old_rows, row_id):
+                    conn.execute(
+                        "UPDATE sync_point SET seq = ?, a_from_ms = ?, "
+                        "a_to_ms = ?, b_ms = ? WHERE id = ?",
+                        (
+                            seq,
+                            point.a_from_ms,
+                            point.a_to_ms,
+                            point.b_ms,
+                            row_id,
+                        ),
+                    )
+            else:
+                conn.execute(
+                    "INSERT INTO sync_point "
+                    "(race_id, seq, a_from_ms, a_to_ms, b_ms) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        RACE_ID,
+                        seq,
+                        point.a_from_ms,
+                        point.a_to_ms,
+                        point.b_ms,
+                    ),
+                )
+
         stored_rows = _sync_point_rows(conn)
 
         offset, _ = _current_offset(conn)
@@ -243,6 +392,13 @@ def replace_sync_points(db: Database, points: list[SyncPoint]) -> dict:
         "offset": {"from_ms": offset.from_ms, "to_ms": offset.to_ms},
         "retracted_publications": retracted,
     }
+
+
+def _seq_of(old_rows: list[sqlite3.Row], row_id: int) -> int:
+    for row in old_rows:
+        if row["id"] == row_id:
+            return row["seq"]
+    raise KeyError(row_id)
 
 
 def _sync_point_row_out(row: sqlite3.Row) -> dict:
